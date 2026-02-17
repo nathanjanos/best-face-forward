@@ -23,6 +23,7 @@ class FaceRegion:
     smile_score: float = 0.0
     eye_openness: float = 1.0
     sharpness: float = 0.0
+    body_forward_score: float = 0.0
     blendshapes: dict[str, float] = field(default_factory=dict)
 
 

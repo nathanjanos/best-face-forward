@@ -169,15 +169,17 @@ class FaceAnalyzer:
         eye_open = _compute_eye_openness(blendshapes)
         yaw, pitch, roll = _compute_head_pose(landmarks, h, w, result, 0)
         sharp = _compute_sharpness(image, bbox)
+        body_forward = _compute_body_forward_score(landmarks)
 
         yaw_score = max(0.0, 1.0 - abs(yaw) / 45.0)
         sharpness_norm = min(sharp / 500.0, 1.0)
 
         quality = (
-            0.30 * gaze
-            + 0.25 * smile
-            + 0.20 * yaw_score
+            0.25 * gaze
+            + 0.20 * smile
+            + 0.15 * yaw_score
             + 0.15 * eye_open
+            + 0.15 * body_forward
             + 0.10 * sharpness_norm
         )
 
@@ -194,6 +196,7 @@ class FaceAnalyzer:
             smile_score=smile,
             eye_openness=eye_open,
             sharpness=sharp,
+            body_forward_score=body_forward,
             blendshapes=blendshapes,
         )
 
@@ -365,3 +368,28 @@ def _compute_sharpness(image: np.ndarray, bbox: tuple[int, int, int, int]) -> fl
     crop = image[y1:y2, x1:x2]
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+
+def _compute_body_forward_score(landmarks: np.ndarray) -> float:
+    """Estimate body-forward orientation from jaw contour asymmetry.
+
+    When a person's body is turned but their head compensates to face
+    the camera, the jaw contour becomes asymmetric — the distance from
+    nose tip to left jaw edge vs. right jaw edge differs.
+    """
+    if landmarks.shape[0] < 478:
+        return 0.5
+
+    nose_tip = landmarks[1, :2]
+    left_jaw = landmarks[234, :2]
+    right_jaw = landmarks[454, :2]
+
+    d_left = float(np.linalg.norm(nose_tip - left_jaw))
+    d_right = float(np.linalg.norm(nose_tip - right_jaw))
+
+    denom = d_left + d_right
+    if denom < 1e-6:
+        return 0.5
+
+    asymmetry = abs(d_left - d_right) / denom
+    return max(0.0, 1.0 - asymmetry * 3.0)

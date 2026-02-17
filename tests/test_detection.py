@@ -64,3 +64,10 @@ def test_blendshapes_populated(all_faces):
     for faces in all_faces:
         for face in faces:
             assert len(face.blendshapes) > 0
+
+
+def test_body_forward_scores_in_range(all_faces):
+    """Body-forward scores should be between 0 and 1."""
+    for faces in all_faces:
+        for face in faces:
+            assert 0.0 <= face.body_forward_score <= 1.0

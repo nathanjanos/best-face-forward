@@ -12,6 +12,16 @@ from .models import FaceRegion, PersonCluster
 
 logger = logging.getLogger(__name__)
 
+# MediaPipe eye outline landmark indices
+LEFT_EYE_OUTLINE = [
+    33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246,
+]
+RIGHT_EYE_OUTLINE = [
+    362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398,
+]
+LEFT_IRIS = [468, 469, 470, 471, 472]
+RIGHT_IRIS = [473, 474, 475, 476, 477]
+
 
 def create_face_mask(
     face: FaceRegion,
@@ -46,6 +56,140 @@ def create_face_mask(
         mask = cv2.GaussianBlur(mask, (blur_size, blur_size), 0)
 
     return mask
+
+
+def create_eye_mask(
+    face: FaceRegion,
+    image_shape: tuple[int, ...],
+    eye_indices: list[int],
+    expansion: float = 1.15,
+) -> np.ndarray:
+    """Create a soft mask from eye outline landmarks.
+
+    Returns a single-channel uint8 mask (0-255) with Gaussian-blurred edges.
+    """
+    h, w = image_shape[:2]
+    eye_pts = face.landmarks[eye_indices, :2].astype(np.int32)
+
+    # Expand around the eye centroid
+    cx = float(eye_pts[:, 0].mean())
+    cy = float(eye_pts[:, 1].mean())
+    expanded = []
+    for pt in eye_pts:
+        dx = pt[0] - cx
+        dy = pt[1] - cy
+        expanded.append([int(cx + dx * expansion), int(cy + dy * expansion)])
+    expanded = np.array(expanded, dtype=np.int32)
+
+    hull = cv2.convexHull(expanded)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillConvexPoly(mask, hull, 255)
+
+    if np.count_nonzero(mask) == 0:
+        return mask
+
+    mask = cv2.GaussianBlur(mask, (7, 7), 0)
+    return mask
+
+
+def refine_eye_regions(
+    source: np.ndarray,
+    blended: np.ndarray,
+    best_face: FaceRegion,
+    ref_face: FaceRegion,
+) -> np.ndarray:
+    """Re-blend eye regions to fix color drift from whole-face seamlessClone.
+
+    Applies a second targeted seamlessClone on each eye, then corrects
+    LAB luminance to match the source.
+    """
+    result = blended.copy()
+    h, w = result.shape[:2]
+
+    for eye_outline, iris_indices in [
+        (LEFT_EYE_OUTLINE, LEFT_IRIS),
+        (RIGHT_EYE_OUTLINE, RIGHT_IRIS),
+    ]:
+        eye_mask = create_eye_mask(best_face, result.shape, eye_outline)
+        if np.count_nonzero(eye_mask) == 0:
+            continue
+
+        # Compute center from iris landmarks at reference face position
+        ref_iris = ref_face.landmarks[iris_indices, :2].mean(axis=0)
+        eye_center = (int(ref_iris[0]), int(ref_iris[1]))
+        eye_center = (max(1, min(eye_center[0], w - 2)), max(1, min(eye_center[1], h - 2)))
+
+        try:
+            result = cv2.seamlessClone(
+                source, result, eye_mask, eye_center, cv2.NORMAL_CLONE,
+            )
+        except cv2.error:
+            logger.debug("Eye seamlessClone failed, skipping eye refinement")
+            continue
+
+        # LAB luminance correction for the eye ROI
+        result = _correct_eye_luminance(source, result, best_face, eye_outline)
+
+    return result
+
+
+def _correct_eye_luminance(
+    source: np.ndarray,
+    blended: np.ndarray,
+    face: FaceRegion,
+    eye_indices: list[int],
+) -> np.ndarray:
+    """Match L-channel mean/std of the eye region between source and blended."""
+    eye_pts = face.landmarks[eye_indices, :2].astype(np.int32)
+    x, y, ew, eh = cv2.boundingRect(eye_pts)
+    h, w = blended.shape[:2]
+
+    # Clamp to image bounds
+    x1, y1 = max(0, x), max(0, y)
+    x2, y2 = min(w, x + ew), min(h, y + eh)
+    if x2 <= x1 or y2 <= y1:
+        return blended
+
+    src_roi = source[y1:y2, x1:x2]
+    bld_roi = blended[y1:y2, x1:x2]
+
+    if src_roi.size == 0 or bld_roi.size == 0:
+        return blended
+
+    src_lab = cv2.cvtColor(src_roi, cv2.COLOR_BGR2LAB).astype(np.float32)
+    bld_lab = cv2.cvtColor(bld_roi, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+    src_mean, src_std = src_lab[:, :, 0].mean(), src_lab[:, :, 0].std()
+    bld_mean, bld_std = bld_lab[:, :, 0].mean(), bld_lab[:, :, 0].std()
+
+    if bld_std < 1e-6:
+        return blended
+
+    # Match L-channel statistics
+    bld_lab[:, :, 0] = (bld_lab[:, :, 0] - bld_mean) * (src_std / bld_std) + src_mean
+    bld_lab[:, :, 0] = np.clip(bld_lab[:, :, 0], 0, 255)
+
+    corrected_roi = cv2.cvtColor(bld_lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+    # Alpha-blend corrected region back (soft transition)
+    eye_mask_roi = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
+    shifted_pts = eye_pts.copy()
+    shifted_pts[:, 0] -= x1
+    shifted_pts[:, 1] -= y1
+    hull = cv2.convexHull(shifted_pts)
+    cv2.fillConvexPoly(eye_mask_roi, hull, 255)
+    eye_mask_roi = cv2.GaussianBlur(eye_mask_roi, (5, 5), 0)
+
+    alpha = eye_mask_roi.astype(np.float32) / 255.0
+    alpha = alpha[:, :, np.newaxis]
+
+    result = blended.copy()
+    result[y1:y2, x1:x2] = (
+        corrected_roi.astype(np.float32) * alpha
+        + blended[y1:y2, x1:x2].astype(np.float32) * (1.0 - alpha)
+    ).astype(np.uint8)
+
+    return result
 
 
 def blend_faces(
@@ -90,6 +234,7 @@ def blend_faces(
 
         try:
             result = cv2.seamlessClone(source, result, mask, center, cv2.NORMAL_CLONE)
+            result = refine_eye_regions(source, result, best_face, ref_face)
             logger.info(
                 "Blended face for person %d (from image %d) at (%d, %d)",
                 ref_face.image_index,
