@@ -16,12 +16,13 @@ logger = logging.getLogger(__name__)
 def create_face_mask(
     face: FaceRegion,
     image_shape: tuple[int, ...],
-    expansion: float = 1.2,
-    blur_size: int = 21,
+    expansion: float = 1.05,
+    blur_size: int = 15,
 ) -> np.ndarray:
     """Create a soft mask from the FACE_OVAL landmarks of a face.
 
-    The mask is a single-channel uint8 image (0–255).
+    The mask is a single-channel uint8 image (0-255).
+    Uses a tight expansion (1.05x) to avoid leaking surrounding context.
     """
     h, w = image_shape[:2]
     oval_pts = face.landmarks[FACE_OVAL_INDICES, :2].astype(np.int32)
@@ -55,28 +56,33 @@ def blend_faces(
 ) -> np.ndarray:
     """Blend the best face for each person into the reference image.
 
+    Each PersonCluster is anchored to a reference face (faces[0]).
+    The blend is placed at the REFERENCE face's center to prevent misalignment.
     Faces already from the reference image are skipped.
     Processes faces top-to-bottom (by y-coordinate) to minimise overlap artifacts.
     """
     result = reference_image.copy()
 
-    # Collect faces that need blending (not from reference image)
-    to_blend: list[FaceRegion] = []
+    # Collect (reference_face, best_face) pairs that need blending
+    to_blend: list[tuple[FaceRegion, FaceRegion]] = []
     for person in persons:
         if person.best_face is None:
             continue
         if person.best_face.image_index == reference_index:
             continue
-        to_blend.append(person.best_face)
+        # faces[0] is always the reference face (set by matching.py)
+        ref_face = person.faces[0]
+        to_blend.append((ref_face, person.best_face))
 
-    # Sort by y-coordinate (top first = back-to-front)
-    to_blend.sort(key=lambda f: f.center[1])
+    # Sort by y-coordinate of reference face (top first = back-to-front)
+    to_blend.sort(key=lambda pair: pair[0].center[1])
 
-    for face in to_blend:
-        source = aligned_images[face.image_index]
-        mask = create_face_mask(face, result.shape)
+    for ref_face, best_face in to_blend:
+        source = aligned_images[best_face.image_index]
+        mask = create_face_mask(best_face, result.shape)
 
-        center = (int(face.center[0]), int(face.center[1]))
+        # Place at the REFERENCE face's center, not the source face's center
+        center = (int(ref_face.center[0]), int(ref_face.center[1]))
 
         # Clamp center to valid range for seamlessClone
         h, w = result.shape[:2]
@@ -85,8 +91,9 @@ def blend_faces(
         try:
             result = cv2.seamlessClone(source, result, mask, center, cv2.NORMAL_CLONE)
             logger.info(
-                "Blended face for person (image %d) at (%d, %d)",
-                face.image_index,
+                "Blended face for person %d (from image %d) at (%d, %d)",
+                ref_face.image_index,
+                best_face.image_index,
                 center[0],
                 center[1],
             )

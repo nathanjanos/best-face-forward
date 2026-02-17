@@ -17,51 +17,71 @@ def _distance(a: tuple[float, float], b: tuple[float, float]) -> float:
 
 def match_faces(
     faces_per_image: list[list[FaceRegion]],
+    reference_index: int,
     distance_threshold: float = DEFAULT_MATCH_DISTANCE_THRESHOLD,
 ) -> list[PersonCluster]:
     """Match faces across images into person clusters.
 
-    Seeds clusters from the image with the most detected faces, then
-    greedily assigns faces from other images by nearest-center distance.
+    Seeds clusters from the REFERENCE image so that only faces with a known
+    position in the reference can be blended.  Faces from other images that
+    don't match any reference face are ignored (they would create ghost faces).
     """
     if not faces_per_image or all(len(f) == 0 for f in faces_per_image):
         return []
 
-    # Find the image with the most faces to seed clusters
-    seed_index = max(range(len(faces_per_image)), key=lambda i: len(faces_per_image[i]))
-    seed_faces = faces_per_image[seed_index]
-
+    # Seed clusters from the reference image only
+    ref_faces = faces_per_image[reference_index]
     clusters: list[PersonCluster] = []
-    for pid, face in enumerate(seed_faces):
+    for pid, face in enumerate(ref_faces):
         cluster = PersonCluster(person_id=pid, faces=[face])
         clusters.append(cluster)
 
-    # Match faces from remaining images
+    if not clusters:
+        return []
+
+    # Match faces from all other images to reference-seeded clusters
     for img_idx, faces in enumerate(faces_per_image):
-        if img_idx == seed_index:
+        if img_idx == reference_index:
             continue
 
-        for face in faces:
-            best_cluster = None
-            best_dist = float("inf")
+        # Use Hungarian-style greedy matching: closest pair first, no double-assignment
+        unmatched_faces = list(faces)
+        claimed_clusters: set[int] = set()
 
-            for cluster in clusters:
-                # Use the average center of existing faces in the cluster
-                cx = sum(f.center[0] for f in cluster.faces) / len(cluster.faces)
-                cy = sum(f.center[1] for f in cluster.faces) / len(cluster.faces)
-                d = _distance(face.center, (cx, cy))
-                if d < best_dist:
-                    best_dist = d
-                    best_cluster = cluster
+        # Build all (face, cluster, distance) pairs
+        pairs = []
+        for fi, face in enumerate(unmatched_faces):
+            for ci, cluster in enumerate(clusters):
+                # Use the reference face center (first face in the cluster) for matching
+                ref_center = cluster.faces[0].center
+                d = _distance(face.center, ref_center)
+                if d < distance_threshold:
+                    pairs.append((d, fi, ci))
 
-            if best_cluster is not None and best_dist < distance_threshold:
-                best_cluster.faces.append(face)
-            else:
-                # New person not seen in the seed image
-                new_id = len(clusters)
-                clusters.append(PersonCluster(person_id=new_id, faces=[face]))
+        # Sort by distance and greedily assign
+        pairs.sort()
+        matched_faces: set[int] = set()
+        for d, fi, ci in pairs:
+            if fi in matched_faces or ci in claimed_clusters:
+                continue
+            clusters[ci].faces.append(unmatched_faces[fi])
+            matched_faces.add(fi)
+            claimed_clusters.add(ci)
 
-    logger.info("Matched faces into %d person clusters", len(clusters))
+    for cluster in clusters:
+        n_images = len({f.image_index for f in cluster.faces})
+        logger.debug(
+            "Person %d: %d faces across %d images",
+            cluster.person_id,
+            len(cluster.faces),
+            n_images,
+        )
+
+    logger.info(
+        "Matched faces into %d person clusters (anchored to reference image %d)",
+        len(clusters),
+        reference_index,
+    )
     return clusters
 
 

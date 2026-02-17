@@ -43,6 +43,6 @@ def test_blend_output_dimensions(loaded_images):
     aligned, _, ref_idx = align_images(loaded_images)
     with FaceAnalyzer() as analyzer:
         faces_per_image = [analyzer.detect(img, i) for i, img in enumerate(aligned)]
-    persons = select_best_faces(match_faces(faces_per_image))
+    persons = select_best_faces(match_faces(faces_per_image, ref_idx))
     result = blend_faces(aligned[ref_idx], aligned, persons, ref_idx)
     assert result.shape == aligned[ref_idx].shape

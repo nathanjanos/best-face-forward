@@ -7,22 +7,24 @@ from best_face_forward.matching import match_faces, select_best_faces
 
 
 @pytest.fixture(scope="session")
-def aligned_images(loaded_images):
+def aligned_data(loaded_images):
     from best_face_forward.alignment import align_images
 
-    aligned, _, _ = align_images(loaded_images)
-    return aligned
+    aligned, _, ref_idx = align_images(loaded_images)
+    return aligned, ref_idx
 
 
 @pytest.fixture(scope="session")
-def faces_per_image(aligned_images):
+def faces_per_image(aligned_data):
+    aligned, _ = aligned_data
     with FaceAnalyzer() as analyzer:
-        return [analyzer.detect(img, i) for i, img in enumerate(aligned_images)]
+        return [analyzer.detect(img, i) for i, img in enumerate(aligned)]
 
 
 @pytest.fixture(scope="session")
-def person_clusters(faces_per_image):
-    return match_faces(faces_per_image)
+def person_clusters(faces_per_image, aligned_data):
+    _, ref_idx = aligned_data
+    return match_faces(faces_per_image, ref_idx)
 
 
 def test_clusters_created(person_clusters):

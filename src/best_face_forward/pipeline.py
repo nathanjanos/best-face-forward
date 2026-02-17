@@ -49,7 +49,7 @@ def run_pipeline(
 
     # 4. Match faces across images
     logger.info("Step 4: Matching faces across images")
-    persons = match_faces(faces_per_image, distance_threshold=match_distance)
+    persons = match_faces(faces_per_image, ref_idx, distance_threshold=match_distance)
 
     # 5. Select best face per person
     logger.info("Step 5: Selecting best face per person")
