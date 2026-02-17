@@ -62,11 +62,12 @@ def create_eye_mask(
     face: FaceRegion,
     image_shape: tuple[int, ...],
     eye_indices: list[int],
-    expansion: float = 1.15,
+    expansion: float = 1.3,
 ) -> np.ndarray:
     """Create a soft mask from eye outline landmarks.
 
-    Returns a single-channel uint8 mask (0-255) with Gaussian-blurred edges.
+    Returns a single-channel uint8 mask (0-255) with heavily blurred edges
+    for organic blending transitions.
     """
     h, w = image_shape[:2]
     eye_pts = face.landmarks[eye_indices, :2].astype(np.int32)
@@ -88,7 +89,8 @@ def create_eye_mask(
     if np.count_nonzero(mask) == 0:
         return mask
 
-    mask = cv2.GaussianBlur(mask, (7, 7), 0)
+    # Heavy blur for wide, soft feathering — eliminates hard edges
+    mask = cv2.GaussianBlur(mask, (21, 21), 0)
     return mask
 
 
@@ -100,8 +102,9 @@ def refine_eye_regions(
 ) -> np.ndarray:
     """Re-blend eye regions to fix color drift from whole-face seamlessClone.
 
-    Applies a second targeted seamlessClone on each eye, then corrects
-    LAB luminance to match the source.
+    Applies a second targeted seamlessClone on each eye, corrects LAB
+    luminance, then smooths the eye boundary with a bilateral filter
+    to eliminate sharp edges and non-organic shapes.
     """
     result = blended.copy()
     h, w = result.shape[:2]
@@ -129,6 +132,9 @@ def refine_eye_regions(
 
         # LAB luminance correction for the eye ROI
         result = _correct_eye_luminance(source, result, best_face, eye_outline)
+
+        # Smooth the eye boundary to remove sharp edges
+        result = _smooth_eye_boundary(result, best_face, eye_outline)
 
     return result
 
@@ -178,7 +184,7 @@ def _correct_eye_luminance(
     shifted_pts[:, 1] -= y1
     hull = cv2.convexHull(shifted_pts)
     cv2.fillConvexPoly(eye_mask_roi, hull, 255)
-    eye_mask_roi = cv2.GaussianBlur(eye_mask_roi, (5, 5), 0)
+    eye_mask_roi = cv2.GaussianBlur(eye_mask_roi, (11, 11), 0)
 
     alpha = eye_mask_roi.astype(np.float32) / 255.0
     alpha = alpha[:, :, np.newaxis]
@@ -187,6 +193,79 @@ def _correct_eye_luminance(
     result[y1:y2, x1:x2] = (
         corrected_roi.astype(np.float32) * alpha
         + blended[y1:y2, x1:x2].astype(np.float32) * (1.0 - alpha)
+    ).astype(np.uint8)
+
+    return result
+
+
+def _smooth_eye_boundary(
+    image: np.ndarray,
+    face: FaceRegion,
+    eye_indices: list[int],
+    expansion: float = 1.6,
+) -> np.ndarray:
+    """Bilateral-filter the eye boundary region to remove sharp edges.
+
+    Uses a wide expansion around the eye to capture the blend boundary,
+    applies a bilateral filter (edge-preserving smooth), then feathers
+    the smoothed result back into the image so only the boundary zone
+    is affected — the iris/pupil detail inside is preserved.
+    """
+    eye_pts = face.landmarks[eye_indices, :2].astype(np.int32)
+    h, w = image.shape[:2]
+
+    # Expanded bounding rect for the smoothing region
+    cx = float(eye_pts[:, 0].mean())
+    cy = float(eye_pts[:, 1].mean())
+    expanded = []
+    for pt in eye_pts:
+        dx = pt[0] - cx
+        dy = pt[1] - cy
+        expanded.append([int(cx + dx * expansion), int(cy + dy * expansion)])
+    expanded = np.array(expanded, dtype=np.int32)
+    x, y, ew, eh = cv2.boundingRect(expanded)
+
+    # Pad the ROI slightly for filter edge effects
+    pad = 4
+    x1, y1 = max(0, x - pad), max(0, y - pad)
+    x2, y2 = min(w, x + ew + pad), min(h, y + eh + pad)
+    if x2 - x1 < 5 or y2 - y1 < 5:
+        return image
+
+    roi = image[y1:y2, x1:x2]
+    smoothed_roi = cv2.bilateralFilter(roi, d=9, sigmaColor=50, sigmaSpace=50)
+
+    # Build a ring mask: the boundary zone between the inner eye and the
+    # outer expanded region — this is where blend artifacts live.
+    roi_h, roi_w = roi.shape[:2]
+
+    # Inner mask (the actual eye — protect detail here)
+    inner_pts = eye_pts.copy()
+    inner_pts[:, 0] -= x1
+    inner_pts[:, 1] -= y1
+    inner_hull = cv2.convexHull(inner_pts)
+    inner_mask = np.zeros((roi_h, roi_w), dtype=np.uint8)
+    cv2.fillConvexPoly(inner_mask, inner_hull, 255)
+
+    # Outer mask (expanded boundary zone)
+    outer_pts = expanded.copy()
+    outer_pts[:, 0] -= x1
+    outer_pts[:, 1] -= y1
+    outer_hull = cv2.convexHull(outer_pts)
+    outer_mask = np.zeros((roi_h, roi_w), dtype=np.uint8)
+    cv2.fillConvexPoly(outer_mask, outer_hull, 255)
+
+    # Ring = outer minus inner — the blend boundary zone
+    ring_mask = cv2.subtract(outer_mask, inner_mask)
+    ring_mask = cv2.GaussianBlur(ring_mask, (15, 15), 0)
+
+    alpha = ring_mask.astype(np.float32) / 255.0
+    alpha = alpha[:, :, np.newaxis]
+
+    result = image.copy()
+    result[y1:y2, x1:x2] = (
+        smoothed_roi.astype(np.float32) * alpha
+        + roi.astype(np.float32) * (1.0 - alpha)
     ).astype(np.uint8)
 
     return result
